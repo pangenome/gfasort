@@ -112,12 +112,14 @@ impl BidirectedGraph {
             // Find simple components (linear chains)
             let components = self.find_simple_components();
 
-            // Merge each component
+            // Merge each component, indexing paths and edges once per round
+            let mut index = CompactionIndex::new(self);
             for component in components {
-                if component.len() >= 2 && self.merge_component_v2(&component) {
+                if component.len() >= 2 && self.merge_component_v2(&component, &mut index) {
                     compacted = true;
                 }
             }
+            index.write_paths(&mut self.paths);
 
             if !compacted {
                 break;
@@ -152,66 +154,30 @@ impl BidirectedGraph {
                 .push(edge.to.flip());
         }
 
-        // Check if two handles are perfect neighbors (can be merged)
-        let are_perfect_neighbors = |from: Handle, to: Handle| -> bool {
-            // Check all paths for both forward and reverse consistency
-            for path in &self.paths {
-                // Check forward direction: from -> to
-                let mut from_to_transitions = 0;
-                let mut from_visits = 0;
-
-                for i in 0..path.steps.len() {
-                    if path.steps[i] == from {
-                        from_visits += 1;
-                        if i + 1 < path.steps.len() {
-                            if path.steps[i + 1] == to {
-                                from_to_transitions += 1;
-                            } else {
-                                // Path continues but doesn't go to 'to'
-                                return false;
-                            }
-                        } else {
-                            // Path ends at 'from'
-                            return false;
+        // For every handle visited by a path, the step that follows it:
+        // Some(next) if every visit is followed by the same handle, None if
+        // a visit ends a path or visits are followed by different handles.
+        let mut path_next: crate::HashMap<Handle, Option<Handle>> = crate::HashMap::default();
+        for path in &self.paths {
+            for (i, &step) in path.steps.iter().enumerate() {
+                let next = path.steps.get(i + 1).copied();
+                path_next
+                    .entry(step)
+                    .and_modify(|seen| {
+                        if *seen != next {
+                            *seen = None;
                         }
-                    }
-                }
-
-                // If we visited 'from' but didn't always go to 'to', not perfect
-                if from_visits > 0 && from_visits != from_to_transitions {
-                    return false;
-                }
-                
-                // Also check reverse: to.flip() -> from.flip()
-                // This ensures bidirected consistency
-                let from_rev = from.flip();
-                let to_rev = to.flip();
-                let mut to_rev_visits = 0;
-                let mut to_rev_to_from_rev = 0;
-                
-                for i in 0..path.steps.len() {
-                    if path.steps[i] == to_rev {
-                        to_rev_visits += 1;
-                        if i + 1 < path.steps.len() {
-                            if path.steps[i + 1] == from_rev {
-                                to_rev_to_from_rev += 1;
-                            } else {
-                                // Reverse path doesn't maintain the chain
-                                return false;
-                            }
-                        } else {
-                            // Path ends at to_rev
-                            return false;
-                        }
-                    }
-                }
-                
-                if to_rev_visits > 0 && to_rev_visits != to_rev_to_from_rev {
-                    return false;
-                }
+                    })
+                    .or_insert(next);
             }
+        }
 
-            true
+        // Two handles are perfect neighbors (can be merged) if every path visit
+        // of `from` continues to `to`, and every visit of to' continues to from'
+        // (bidirected consistency)
+        let are_perfect_neighbors = |from: Handle, to: Handle| -> bool {
+            path_next.get(&from).is_none_or(|next| *next == Some(to))
+                && path_next.get(&to.flip()).is_none_or(|next| *next == Some(from.flip()))
         };
 
         // Find linear chains
@@ -288,15 +254,20 @@ impl BidirectedGraph {
     }
     
     /// Merge a component (chain of handles) into a single node - Version 2
-    /// Returns true if the merge was successful
-    fn merge_component_v2(&mut self, handles: &[Handle]) -> bool {
+    /// Returns true if the merge was successful.
+    ///
+    /// Paths are read and rewritten through `index`, and only on the steps
+    /// that visit the chain's nodes; `compact` writes them back after the
+    /// round. Only the edges touching the chain are replaced.
+    fn merge_component_v2(&mut self, handles: &[Handle], index: &mut CompactionIndex) -> bool {
         if handles.len() < 2 {
             return false;
         }
 
-
         // First, build a complete mapping of what needs to be replaced
-        // This includes both the handles in the chain and their flipped versions
+        // This includes both the handles in the chain and their flipped versions:
+        // each handle maps to its position in the forward chain, each flipped
+        // handle to its position in the reverse chain
         let mut handle_mapping = crate::HashMap::default();
         
         // Create new sequence by concatenating
@@ -316,151 +287,103 @@ impl BidirectedGraph {
         let new_handle_forward = Handle::forward(new_node_id);
         let new_handle_reverse = Handle::reverse(new_node_id);
         
-        // Build complete handle mapping
-        // Map each handle in the chain to its position in the new node
         for (i, &handle) in handles.iter().enumerate() {
-            // The forward chain maps to forward new node
-            handle_mapping.insert(handle, (new_handle_forward, i, false));
-            // The reverse of each handle maps to reverse position
-            let rev_handle = handle.flip();
-            let rev_position = handles.len() - 1 - i;
-            handle_mapping.insert(rev_handle, (new_handle_reverse, rev_position, true));
+            handle_mapping.insert(handle, i);
+            handle_mapping.insert(handle.flip(), handles.len() - 1 - i);
         }
-        
-        // Validate that paths can be properly updated
-        for path in &self.paths {
-            let mut i = 0;
-            while i < path.steps.len() {
-                if let Some((_, chain_pos, _)) = handle_mapping.get(&path.steps[i]) {
-                    // Found a handle from our chain
-                    // Check if it's the start of the complete forward chain
-                    if *chain_pos == 0 {
-                        // Check if the complete chain follows
-                        let mut chain_complete = true;
-                        if i + handles.len() <= path.steps.len() {
-                            for j in 0..handles.len() {
-                                if path.steps[i + j] != handles[j] {
-                                    chain_complete = false;
-                                    break;
-                                }
-                            }
-                            if chain_complete {
-                                i += handles.len();
-                                continue;
-                            }
-                        }
-                    }
-                    
-                    // Check if it's the start of the complete reverse chain
-                    let rev_chain: Vec<Handle> = handles.iter().rev().map(|h| h.flip()).collect();
-                    if path.steps[i] == rev_chain[0] {
-                        let mut chain_complete = true;
-                        if i + rev_chain.len() <= path.steps.len() {
-                            for j in 0..rev_chain.len() {
-                                if path.steps[i + j] != rev_chain[j] {
-                                    chain_complete = false;
-                                    break;
-                                }
-                            }
-                            if chain_complete {
-                                i += rev_chain.len();
-                                continue;
-                            }
-                        }
-                    }
-                    
-                    // If we get here, the handle appears but not as part of a complete chain
-                    // Cannot compact this chain
-                    return false;
+        let rev_chain: Vec<Handle> = handles.iter().rev().map(|h| h.flip()).collect();
+        let merged_node_ids: crate::HashSet<usize> =
+            handles.iter().map(|h| h.node_id()).collect();
+
+        // Steps on the chain's nodes, in path order. A forward chain starts
+        // at handles[0] and a reverse one at rev_chain[0], both on the chain,
+        // so no other step can be part of a chain occurrence.
+        let occurrences = index.steps_on(&merged_node_ids);
+
+        // Validate that paths can be properly updated: every step on the
+        // chain must lie in a complete forward or reverse chain occurrence
+        let mut covered = crate::HashSet::default();
+        for &(path, step) in &occurrences {
+            if covered.contains(&(path, step)) {
+                continue;
+            }
+            let handle = index.handle(path, step);
+            let forward = if handle_mapping[&handle] == 0 {
+                index.match_chain(path, step, handles)
+            } else {
+                None
+            };
+            let found = forward.or_else(|| {
+                if handle == rev_chain[0] {
+                    index.match_chain(path, step, &rev_chain)
+                } else {
+                    None
                 }
-                i += 1;
+            });
+            match found {
+                Some(steps) => covered.extend(steps.into_iter().map(|s| (path, s))),
+                // The handle appears but not as part of a complete chain:
+                // cannot compact this chain
+                None => return false,
             }
         }
         
         // All paths validated - proceed with the merge
         self.add_node(new_node_id, new_sequence);
 
-        // Update all paths
-        for path in &mut self.paths {
-            let mut new_steps = Vec::new();
-            let mut i = 0;
-
-            while i < path.steps.len() {
-                // Check for forward chain
-                if i + handles.len() <= path.steps.len() {
-                    let mut is_forward_chain = true;
-                    for j in 0..handles.len() {
-                        if path.steps[i + j] != handles[j] {
-                            is_forward_chain = false;
-                            break;
-                        }
-                    }
-                    if is_forward_chain {
-                        new_steps.push(new_handle_forward);
-                        i += handles.len();
-                        continue;
-                    }
-                }
-
-                // Check for reverse chain
-                let rev_chain: Vec<Handle> = handles.iter().rev().map(|h| h.flip()).collect();
-                if i + rev_chain.len() <= path.steps.len() {
-                    let mut is_reverse_chain = true;
-                    for j in 0..rev_chain.len() {
-                        if path.steps[i + j] != rev_chain[j] {
-                            is_reverse_chain = false;
-                            break;
-                        }
-                    }
-                    if is_reverse_chain {
-                        new_steps.push(new_handle_reverse);
-                        i += rev_chain.len();
-                        continue;
-                    }
-                }
-
-                // Not part of a chain, keep as is
-                new_steps.push(path.steps[i]);
-                i += 1;
+        // Update all paths: replace each forward or reverse chain occurrence
+        // by the new node, scanning like a left-to-right pass over the path
+        let mut replaced = crate::HashSet::default();
+        for &(path, step) in &occurrences {
+            if replaced.contains(&(path, step)) {
+                continue;
             }
-
-            path.steps = new_steps;
+            for (chain, new_handle) in [
+                (handles, new_handle_forward),
+                (rev_chain.as_slice(), new_handle_reverse),
+            ] {
+                if let Some(steps) = index.match_chain(path, step, chain) {
+                    replaced.extend(steps.iter().map(|&s| (path, s)));
+                    index.replace(path, &steps, new_handle);
+                    break;
+                }
+            }
         }
         
         // Update edges
         let first_handle = handles[0];
         let last_handle = handles[handles.len() - 1];
 
-        // Build set of all node IDs being merged for quick lookup
-        let merged_node_ids: crate::HashSet<usize> =
-            handles.iter().map(|h| h.node_id()).collect();
+        // Edges touching the chain; all others are kept as they are
+        let mut touched: Vec<BiEdge> = index
+            .edges_on(&merged_node_ids)
+            .into_iter()
+            .filter(|edge| self.edges.contains(edge))
+            .collect();
+        touched.sort_unstable();
+        touched.dedup();
 
-        // Build new edge set
-        let mut new_edges = crate::HashSet::default();
-
-        for edge in &self.edges {
+        let mut new_edges = Vec::new();
+        for edge in &touched {
+            self.edges.remove(edge);
             let from_in_chain = merged_node_ids.contains(&edge.from.node_id());
             let to_in_chain = merged_node_ids.contains(&edge.to.node_id());
 
             if from_in_chain && to_in_chain {
                 // Both ends are in the chain - this is an internal edge, skip it
                 continue;
-            } else if !from_in_chain && !to_in_chain {
-                // Neither end is in the chain - keep edge as-is
-                new_edges.insert(edge.clone());
-            } else if from_in_chain && !to_in_chain {
+            } else if from_in_chain {
                 // Edge goes FROM a node in the chain TO outside
                 // Check if it's from the last handle of the forward chain
                 if edge.from == last_handle {
-                    new_edges.insert(BiEdge {
+                    new_edges.push(BiEdge {
                         from: new_handle_forward,
                         to: edge.to,
                     });
                 }
                 // Check if it's from the first handle of the reverse chain
-                let first_rev = first_handle.flip();
-                if edge.from == first_rev {
-                    new_edges.insert(BiEdge {
+                if edge.from == first_handle.flip() {
+                    new_edges.push(BiEdge {
                         from: new_handle_reverse,
                         to: edge.to,
                     });
@@ -469,23 +392,25 @@ impl BidirectedGraph {
                 // Edge goes FROM outside TO a node in the chain
                 // Check if it's to the first handle of the forward chain
                 if edge.to == first_handle {
-                    new_edges.insert(BiEdge {
+                    new_edges.push(BiEdge {
                         from: edge.from,
                         to: new_handle_forward,
                     });
                 }
                 // Check if it's to the last handle of the reverse chain
-                let last_rev = last_handle.flip();
-                if edge.to == last_rev {
-                    new_edges.insert(BiEdge {
+                if edge.to == last_handle.flip() {
+                    new_edges.push(BiEdge {
                         from: edge.from,
                         to: new_handle_reverse,
                     });
                 }
             }
         }
-
-        self.edges = new_edges;
+        for edge in new_edges {
+            if self.edges.insert(edge) {
+                index.add_edge(edge);
+            }
+        }
 
         // Remove old nodes (set to None in Vec)
         for &handle in handles {
@@ -1990,6 +1915,126 @@ impl BidirectedGraph {
 
         if verbose {
             eprintln!("\n[apply_ordering] Applied ordering: renumbered {} nodes\n", old_to_new.len());
+        }
+    }
+}
+
+/// Paths as linked lists of steps, with the steps and edges on each node,
+/// so that merging a chain reads and rewrites only the steps and edges on
+/// its nodes instead of every path and edge.
+struct CompactionIndex {
+    /// Per path, per step: its handle, the next live step (`END` after the
+    /// last), and whether it is still live. A merge keeps the first step of
+    /// a chain occurrence and unlinks the others.
+    handles: Vec<Vec<Handle>>,
+    next: Vec<Vec<usize>>,
+    live: Vec<Vec<bool>>,
+    /// Steps on each node, as (path, step); stale once a merge rewrites them
+    steps_on_node: HashMap<usize, Vec<(usize, usize)>>,
+    /// Edges on each node; stale once an edge is removed
+    edges_on_node: HashMap<usize, Vec<BiEdge>>,
+}
+
+impl CompactionIndex {
+    const END: usize = usize::MAX;
+
+    fn new(graph: &BidirectedGraph) -> Self {
+        let mut steps_on_node: HashMap<usize, Vec<(usize, usize)>> = HashMap::default();
+        for (path, p) in graph.paths.iter().enumerate() {
+            for (step, handle) in p.steps.iter().enumerate() {
+                steps_on_node.entry(handle.node_id()).or_default().push((path, step));
+            }
+        }
+        let mut index = CompactionIndex {
+            handles: graph.paths.iter().map(|p| p.steps.clone()).collect(),
+            next: graph
+                .paths
+                .iter()
+                .map(|p| (1..=p.steps.len()).map(|s| if s < p.steps.len() { s } else { Self::END }).collect())
+                .collect(),
+            live: graph.paths.iter().map(|p| vec![true; p.steps.len()]).collect(),
+            steps_on_node,
+            edges_on_node: HashMap::default(),
+        };
+        for &edge in &graph.edges {
+            index.add_edge(edge);
+        }
+        index
+    }
+
+    fn add_edge(&mut self, edge: BiEdge) {
+        self.edges_on_node.entry(edge.from.node_id()).or_default().push(edge);
+        if edge.to.node_id() != edge.from.node_id() {
+            self.edges_on_node.entry(edge.to.node_id()).or_default().push(edge);
+        }
+    }
+
+    /// Edges recorded on `nodes`, possibly removed since, possibly repeated
+    fn edges_on(&self, nodes: &HashSet<usize>) -> Vec<BiEdge> {
+        nodes
+            .iter()
+            .filter_map(|node| self.edges_on_node.get(node))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn handle(&self, path: usize, step: usize) -> Handle {
+        self.handles[path][step]
+    }
+
+    /// Live steps on `nodes`, in path order
+    fn steps_on(&self, nodes: &HashSet<usize>) -> Vec<(usize, usize)> {
+        let mut steps: Vec<(usize, usize)> = nodes
+            .iter()
+            .filter_map(|node| self.steps_on_node.get(node))
+            .flatten()
+            .copied()
+            .filter(|&(path, step)| {
+                self.live[path][step] && nodes.contains(&self.handles[path][step].node_id())
+            })
+            .collect();
+        steps.sort_unstable();
+        steps.dedup();
+        steps
+    }
+
+    /// The steps of `chain` if the path spells it from `step` on
+    fn match_chain(&self, path: usize, step: usize, chain: &[Handle]) -> Option<Vec<usize>> {
+        let mut steps = Vec::with_capacity(chain.len());
+        let mut current = step;
+        for &handle in chain {
+            if current == Self::END || self.handles[path][current] != handle {
+                return None;
+            }
+            steps.push(current);
+            current = self.next[path][current];
+        }
+        Some(steps)
+    }
+
+    /// Replace consecutive `steps` of a path by one step on `handle`
+    fn replace(&mut self, path: usize, steps: &[usize], handle: Handle) {
+        let (&first, rest) = steps.split_first().expect("a chain occurrence has steps");
+        let last = *steps.last().expect("a chain occurrence has steps");
+        self.handles[path][first] = handle;
+        self.next[path][first] = self.next[path][last];
+        for &step in rest {
+            self.live[path][step] = false;
+        }
+        self.steps_on_node.entry(handle.node_id()).or_default().push((path, first));
+    }
+
+    /// Write the live steps back to the paths
+    fn write_paths(&self, paths: &mut [BiPath]) {
+        for (path, p) in paths.iter_mut().enumerate() {
+            let mut steps = Vec::with_capacity(p.steps.len());
+            let mut current = if p.steps.is_empty() { Self::END } else { 0 };
+            while current != Self::END {
+                steps.push(self.handles[path][current]);
+                current = self.next[path][current];
+            }
+            p.steps = steps;
         }
     }
 }
