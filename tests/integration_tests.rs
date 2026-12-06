@@ -224,3 +224,27 @@ fn test_written_gfa_is_reproducible() {
         assert!(run() == first, "sorted GFA differs between identical runs");
     }
 }
+
+/// Grooming and topological sort index the edges once instead of scanning
+/// all of them for every node. The written graph must stay byte-identical to
+/// the scanning implementation (gfasort 4a8ff00), whose SHA-256 is pinned here.
+#[test]
+fn test_groom_and_topological_sort_match_reference() {
+    use sha2::{Digest, Sha256};
+    let test_file = Path::new("tests/data/DRB1-3123.gfa");
+    let sorted_sha256 = |step: fn(&mut BidirectedGraph, u8)| {
+        let mut graph = gfa_parser::load_gfa(test_file).expect("Failed to load GFA");
+        step(&mut graph, 0);
+        let mut out = Vec::new();
+        graph.write_gfa(&mut out).expect("Failed to write GFA");
+        format!("{:x}", Sha256::digest(&out))
+    };
+    assert_eq!(
+        sorted_sha256(groom_only),
+        "9b24e3888ae0913434fb2968c4e86956b51d61e3ced4d4f3bb9bea1318d2ef79"
+    );
+    assert_eq!(
+        sorted_sha256(topological_sort_only),
+        "1c3b42b8984eb1f34a7381655ca2322ae29b731b9b8c43da3e68810b5f1abe8d"
+    );
+}
