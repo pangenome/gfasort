@@ -132,6 +132,13 @@ impl BidirectedGraph {
             seeds
         };
 
+        // Successors of each handle, built once for all components
+        let next_handles = if use_bfs && !use_coverage_dfs {
+            self.next_handles_sorted()
+        } else {
+            crate::HashMap::default()
+        };
+
         // Process all components
         let mut component_count = 0;
         while visited.len() < self.nodes.len() {
@@ -161,7 +168,7 @@ impl BidirectedGraph {
             if use_coverage_dfs {
                 self.groom_coverage_weighted_dfs(&current_seeds, &mut visited, &mut flipped, &edge_coverage);
             } else if use_bfs {
-                self.groom_bfs_majority(&current_seeds, &mut visited, &mut flipped);
+                Self::groom_bfs_majority(&current_seeds, &next_handles, &mut visited, &mut flipped);
             } else {
                 self.groom_dfs(&current_seeds, &mut visited, &mut flipped);
             }
@@ -198,10 +205,31 @@ impl BidirectedGraph {
         final_order
     }
 
+    /// Handles reachable in one step from each handle, following both edge forms:
+    /// - Direct edge: stored as A -> B, we can follow from A to B
+    /// - Complement edge: stored as A -> B, implies B' -> A' (where ' = flip),
+    ///   so from B' we can follow to A'
+    ///
+    /// Each list is sorted for deterministic iteration (like ODGI).
+    fn next_handles_sorted(&self) -> crate::HashMap<Handle, Vec<Handle>> {
+        let mut next_handles: crate::HashMap<Handle, Vec<Handle>> = crate::HashMap::default();
+        for edge in &self.edges {
+            next_handles.entry(edge.from).or_default().push(edge.to);
+            // A self-complementary edge (B' == A) is followed once
+            if edge.to.flip() != edge.from {
+                next_handles.entry(edge.to.flip()).or_default().push(edge.from.flip());
+            }
+        }
+        for nexts in next_handles.values_mut() {
+            nexts.sort_unstable();
+        }
+        next_handles
+    }
+
     /// BFS-based grooming - ODGI greedy algorithm
     /// Just uses edge orientation on first visit, no fancy majority voting
-    fn groom_bfs_majority(&self, seeds: &[Handle], visited: &mut HashSet<usize>,
-                         flipped: &mut HashSet<usize>) {
+    fn groom_bfs_majority(seeds: &[Handle], next_handles: &crate::HashMap<Handle, Vec<Handle>>,
+                         visited: &mut HashSet<usize>, flipped: &mut HashSet<usize>) {
         let mut queue = VecDeque::new();
         let verbose_groom = std::env::var("SEQRUSH_GROOM_DEBUG").is_ok();
 
@@ -226,31 +254,9 @@ impl BidirectedGraph {
             }
         }
 
-        // BFS traversal - pure ODGI greedy algorithm
-        // IMPORTANT: We need to consider both direct and complement edges
-        // - Direct edge: stored as A -> B, we can follow from A to B
-        // - Complement edge: stored as A -> B, implies B' -> A' (where ' = flip)
-        //   So if current == B', we can follow to A'
+        // BFS traversal - pure ODGI greedy algorithm, over both edge forms
         while let Some(current) = queue.pop_front() {
-            // Collect all edges going FROM current (both direct and complement forms)
-            let mut next_handles: Vec<Handle> = Vec::new();
-
-            for edge in &self.edges {
-                // Direct form: edge.from == current -> next = edge.to
-                if edge.from == current {
-                    next_handles.push(edge.to);
-                }
-                // Complement form: edge.to.flip() == current -> next = edge.from.flip()
-                // (if stored edge is A -> B, complement is B' -> A')
-                else if edge.to.flip() == current {
-                    next_handles.push(edge.from.flip());
-                }
-            }
-
-            // Sort for deterministic iteration (like ODGI)
-            next_handles.sort_by_key(|h| (h.node_id(), h.is_reverse()));
-
-            for next in next_handles {
+            for &next in next_handles.get(&current).map_or(&[][..], Vec::as_slice) {
                 if !visited.contains(&next.node_id()) {
                     visited.insert(next.node_id());
 

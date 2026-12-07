@@ -1137,38 +1137,28 @@ impl BidirectedGraph {
     ///
     /// Heads are sorted by their earliest position in paths for path-aware sorting
     pub fn find_head_nodes(&self) -> Vec<Handle> {
-        let mut heads = Vec::new();
-
-        for (node_id, node_opt) in self.nodes.iter().enumerate() {
-            if node_opt.is_none() {
-                continue;
-            }
-            // Check if the forward handle has ANY incoming edges to its left side
-            // This matches ODGI's follow_edges(handle, true) which follows edges going LEFT
-            let fwd_handle = Handle::forward(node_id);
-            let rev_handle = Handle::reverse(node_id);
-            let mut has_left_incoming = false;
-
-            for edge in &self.edges {
-                // Direct: edge stored in form that goes TO fwd_handle
-                if edge.to == fwd_handle {
-                    has_left_incoming = true;
-                    break;
+        // Mark, in one pass over the edges, every node whose forward handle has
+        // an incoming edge on its left side (ODGI's follow_edges(handle, true)):
+        // direct form X -> n+ (edge.to == n+) or complement form n- -> X
+        // (edge.from == n-).
+        let mut has_left_incoming = vec![false; self.nodes.len()];
+        for edge in &self.edges {
+            for handle in [edge.to, edge.from.flip()] {
+                if !handle.is_reverse() {
+                    if let Some(flag) = has_left_incoming.get_mut(handle.node_id()) {
+                        *flag = true;
+                    }
                 }
-                // Complement: original edge went TO fwd_handle, but stored as complement
-                // Original: X -> fwd_handle, Complement: fwd_handle.flip() -> X.flip()
-                // If complement stored, edge.from == rev_handle
-                if edge.from == rev_handle {
-                    has_left_incoming = true;
-                    break;
-                }
-            }
-
-            // If no left incoming edges, this is a head
-            if !has_left_incoming {
-                heads.push(fwd_handle);
             }
         }
+
+        let mut heads: Vec<Handle> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(node_id, node_opt)| node_opt.is_some() && !has_left_incoming[*node_id])
+            .map(|(node_id, _)| Handle::forward(node_id))
+            .collect();
 
         // Sort by path position for path-aware topological sorting
         // Nodes that appear earlier in paths are processed first
@@ -1249,8 +1239,9 @@ impl BidirectedGraph {
         // Track which nodes have been visited (not handles, nodes!)
         let mut visited_nodes = HashSet::default();
 
-        // Unvisited - track which handles haven't been processed yet
-        let mut unvisited = HashSet::default();
+        // Unvisited - track which handles haven't been processed yet.
+        // Ordered, so the lowest unvisited handle is its first element.
+        let mut unvisited = BTreeSet::new();
         for (node_id, node_opt) in self.nodes.iter().enumerate() {
             if node_opt.is_some() {
                 // Both orientations start as unvisited
@@ -1259,11 +1250,32 @@ impl BidirectedGraph {
             }
         }
 
-        // Seeds for breaking cycles - keep as Vec to preserve path-ordered heads
-        let mut seeds: Vec<Handle> = Vec::new();
+        // Seeds for breaking cycles, taken lowest handle first (like ODGI)
+        let mut seeds: BTreeSet<Handle> = BTreeSet::new();
 
-        // Track masked (logically removed) edges
-        let mut masked_edges = HashSet::default();
+        // Index the edges once, in ODGI's deterministic iteration order (by
+        // from, then to). For a handle h, `incoming[h]` holds the edges that
+        // enter h (stored X -> h, or complement h' -> X') and `outgoing[h]`
+        // the edges that leave h (stored h -> X, or complement X' -> h'), as
+        // indices into `edges`, in that order.
+        let mut edges: Vec<BiEdge> = self.edges.iter().copied().collect();
+        edges.sort_unstable();
+        let mut incoming: HashMap<Handle, Vec<usize>> = HashMap::default();
+        let mut outgoing: HashMap<Handle, Vec<usize>> = HashMap::default();
+        for (i, edge) in edges.iter().enumerate() {
+            incoming.entry(edge.to).or_default().push(i);
+            if edge.from.flip() != edge.to {
+                incoming.entry(edge.from.flip()).or_default().push(i);
+            }
+            outgoing.entry(edge.from).or_default().push(i);
+            if edge.to.flip() != edge.from {
+                outgoing.entry(edge.to.flip()).or_default().push(i);
+            }
+        }
+        let no_edges: Vec<usize> = Vec::new();
+
+        // Track masked (logically removed) edges, by index into `edges`
+        let mut masked = vec![false; edges.len()];
 
         // Initialize with heads or tails if requested
         // ODGI: "Dump all the heads into the oriented set, rather than having them as seeds."
@@ -1299,9 +1311,8 @@ impl BidirectedGraph {
                 // ODGI uses a while loop to keep trying seeds until one is unvisited
 
                 // Process seeds in NODE ID ORDER (like ODGI)
-                while !seeds.is_empty() && s.is_empty() {
-                    seeds.sort_by_key(|h| (h.node_id(), h.is_reverse()));
-                    let handle = seeds.remove(0);  // Take lowest node ID
+                while s.is_empty() {
+                    let Some(handle) = seeds.pop_first() else { break };  // Lowest node ID
                     if unvisited.contains(&handle) {
                         s.insert(handle);
                         unvisited.remove(&handle);
@@ -1319,16 +1330,8 @@ impl BidirectedGraph {
                 // Use NODE ID order (not path order) to preserve SGD layout
                 // ODGI picks lowest node ID to maintain existing ordering
                 if s.is_empty() && !unvisited.is_empty() {
-                    // Get handle with lowest node ID (forward orientation first)
-                    let min_handle = unvisited.iter()
-                        .min_by_key(|h| {
-                            (
-                                h.node_id(),        // Lowest node ID (respects SGD ordering)
-                                h.is_reverse()      // Forward before reverse
-                            )
-                        })
-                        .cloned()
-                        .unwrap();
+                    // Handle with lowest node ID, forward orientation first
+                    let min_handle = *unvisited.first().unwrap();
 
                     s.insert(min_handle);
                     unvisited.remove(&min_handle);
@@ -1360,58 +1363,23 @@ impl BidirectedGraph {
                     }
                 }
 
-                // Look at edges coming into this handle (backward edges)
-                // These are edges that should be "consumed" by placing this handle
-                // Sort edges for deterministic iteration
-                let mut edges_vec: Vec<_> = self.edges.iter().cloned().collect();
-                edges_vec.sort_by_key(|e| (e.from.node_id(), e.from.is_reverse(), e.to.node_id(), e.to.is_reverse()));
-
-                // Helper: check if edge (or its complement) goes TO handle
-                let edge_goes_to = |edge: &BiEdge, h: Handle| -> bool {
-                    // Direct: edge.to == h
-                    // Complement: stored edge A->B, complement B-->A-, complement.to = A-
-                    //   If complement.to == h, then edge.from.flip() == h, i.e., edge.from == h.flip()
-                    edge.to == h || edge.from == h.flip()
-                };
-
-                // Helper: check if edge (or its complement) goes FROM handle
-                let edge_goes_from = |edge: &BiEdge, h: Handle| -> bool {
-                    // Direct: edge.from == h
-                    // Complement: stored edge A->B, complement B-->A-, complement.from = B-
-                    //   If complement.from == h, then edge.to.flip() == h, i.e., edge.to == h.flip()
-                    edge.from == h || edge.to == h.flip()
-                };
-
-                // Helper: get the "to" handle for an edge going FROM handle h
-                let get_next_handle = |edge: &BiEdge, h: Handle| -> Handle {
-                    if edge.from == h {
-                        edge.to  // Direct form
-                    } else {
-                        // Complement form: edge.to == h.flip(), complement goes FROM h TO edge.from.flip()
-                        edge.from.flip()
-                    }
-                };
-
                 // ODGI: Only mask incoming edges from ALREADY VISITED nodes
                 // This handles edges from cycle entry points that were visited earlier
-                for edge in &edges_vec {
-                    if edge_goes_to(edge, forward_handle) && !masked_edges.contains(edge) {
-                        // Get the source node of this incoming edge
+                for &i in incoming.get(&forward_handle).unwrap_or(&no_edges) {
+                    if !masked[i] {
+                        let edge = &edges[i];
+                        // Source node of this incoming edge: edge.from for the
+                        // direct form, edge.to for the complement form
                         let source_node_id = if edge.to == forward_handle {
                             edge.from.node_id()
                         } else {
-                            // Complement case: stored edge A->B, we matched via edge.from == forward_handle.flip()
-                            // So complement edge is forward_handle -> A-, source is forward_handle
-                            // Wait, edge_goes_to checks edge.from == h.flip(), so stored edge has from=h.flip()
-                            // That means the complement edge goes TO h, FROM edge.to.flip()
-                            // But we're looking at incoming edges, so source is edge.to.flip().node_id()
-                            edge.to.flip().node_id()
+                            edge.to.node_id()
                         };
 
                         // Only mask if source node is already visited (not in unvisited)
                         let source_forward = Handle::forward(source_node_id);
                         if !unvisited.contains(&source_forward) && !unvisited.contains(&source_forward.flip()) {
-                            masked_edges.insert(edge.clone());
+                            masked[i] = true;
                             if verbose {
                                 eprintln!("[exact_odgi]   Masking incoming edge from visited node: {} {} -> {} {}",
                                          edge.from.node_id(),
@@ -1425,10 +1393,16 @@ impl BidirectedGraph {
 
                 // Look at edges going out from this handle (forward edges)
                 // ODGI always follows edges from forward orientation
-                for edge in &edges_vec {
-                    if edge_goes_from(edge, forward_handle) && !masked_edges.contains(edge) {
-                        masked_edges.insert(edge.clone());
-                        let next_handle = get_next_handle(edge, forward_handle);
+                for &i in outgoing.get(&forward_handle).unwrap_or(&no_edges) {
+                    if !masked[i] {
+                        masked[i] = true;
+                        let edge = &edges[i];
+                        // Direct form leads to edge.to, complement form to edge.from'
+                        let next_handle = if edge.from == forward_handle {
+                            edge.to
+                        } else {
+                            edge.from.flip()
+                        };
 
                         if verbose {
                             eprintln!("[exact_odgi]   Processing outgoing edge: {} {} -> {} {}",
@@ -1441,15 +1415,11 @@ impl BidirectedGraph {
                         // Only process if not yet visited
                         if unvisited.contains(&next_handle) {
                             // Check if next_handle has any other unmasked incoming edges
-                            let mut has_unmasked_incoming = false;
-
-                            for other_edge in &edges_vec {
-                                if edge_goes_to(other_edge, next_handle) &&
-                                   !masked_edges.contains(other_edge) {
-                                    has_unmasked_incoming = true;
-                                    break;
-                                }
-                            }
+                            let has_unmasked_incoming = incoming
+                                .get(&next_handle)
+                                .unwrap_or(&no_edges)
+                                .iter()
+                                .any(|&j| !masked[j]);
 
                             if !has_unmasked_incoming {
                                 // No more incoming edges, ready to process
@@ -1463,9 +1433,7 @@ impl BidirectedGraph {
                                 }
                             } else {
                                 // Still has dependencies, mark as potential seed for cycle breaking
-                                if !seeds.contains(&next_handle) {
-                                    seeds.push(next_handle);
-                                }
+                                seeds.insert(next_handle);
                                 if verbose {
                                     eprintln!("[exact_odgi]     Marking as seed: node {} orient {}",
                                              next_handle.node_id(),
