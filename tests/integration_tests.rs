@@ -248,3 +248,73 @@ fn test_groom_and_topological_sort_match_reference() {
         "1c3b42b8984eb1f34a7381655ca2322ae29b731b9b8c43da3e68810b5f1abe8d"
     );
 }
+
+/// DRB1-3123.gfa with every node cut into one node per base, so that unchop
+/// has chains to merge.
+fn chopped_drb1() -> BidirectedGraph {
+    let graph = gfa_parser::load_gfa(Path::new("tests/data/DRB1-3123.gfa")).expect("Failed to load GFA");
+    let mut chopped = BidirectedGraph::new();
+    // Base node ids of each original node, in sequence order
+    let mut bases: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
+    let mut next_id = 1;
+    for (id, node) in graph.nodes.iter().enumerate() {
+        let Some(node) = node else { continue };
+        for &base in &node.sequence {
+            chopped.add_node(next_id, vec![base]);
+            bases[id].push(next_id);
+            next_id += 1;
+        }
+        for pair in bases[id].windows(2) {
+            chopped.add_edge(Handle::forward(pair[0]), Handle::forward(pair[1]));
+        }
+    }
+    // Leave a node from its last base forward or its first base in reverse,
+    // enter it at its first base forward or its last base in reverse
+    let exit = |h: Handle| match h.is_reverse() {
+        false => Handle::forward(*bases[h.node_id()].last().unwrap()),
+        true => Handle::reverse(bases[h.node_id()][0]),
+    };
+    let entry = |h: Handle| exit(h.flip()).flip();
+    let mut edges: Vec<BiEdge> = graph.edges.iter().copied().collect();
+    edges.sort_unstable();
+    for edge in edges {
+        chopped.add_edge(exit(edge.from), entry(edge.to));
+    }
+    for path in &graph.paths {
+        let mut steps = Vec::new();
+        for step in &path.steps {
+            let ids = &bases[step.node_id()];
+            if step.is_reverse() {
+                steps.extend(ids.iter().rev().map(|&id| (id, true)));
+            } else {
+                steps.extend(ids.iter().map(|&id| (id, false)));
+            }
+        }
+        chopped.build_path(path.name.clone(), steps);
+    }
+    chopped
+}
+
+/// Unchop indexes path steps and edges once per round instead of scanning
+/// every path and edge for every merged chain. S and P lines, and the set of
+/// L lines, must stay identical to the scanning implementation (gfasort
+/// d639f50), whose SHA-256 is pinned here. The order of L lines follows the
+/// insertion history of the edge hash set, so L lines are sorted first.
+#[test]
+fn test_unchop_matches_reference() {
+    use sha2::{Digest, Sha256};
+    let mut graph = chopped_drb1();
+    let chopped_nodes = graph.node_count();
+    unchop_only(&mut graph, 0);
+    assert!(graph.node_count() < chopped_nodes, "unchop merged no chain");
+    let mut out = Vec::new();
+    graph.write_gfa(&mut out).expect("Failed to write GFA");
+    let text = String::from_utf8(out).expect("GFA is UTF-8");
+    let (mut links, other): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| l.starts_with("L\t"));
+    links.sort_unstable();
+    let canonical = other.iter().chain(links.iter()).map(|l| format!("{l}\n")).collect::<String>();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(canonical.as_bytes())),
+        "78f494da999ba7c8d454920d102211925121f46f81bd2f79ba8d53c925cac473"
+    );
+}
