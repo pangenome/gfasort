@@ -9,6 +9,7 @@ use crate::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::thread;
 use std::time::Duration;
+use rayon::prelude::*;
 
 /// Path index structure - simplified version of ODGI's XP
 pub struct PathIndex {
@@ -249,10 +250,13 @@ impl Default for PathSGDParams {
     }
 }
 
-/// Deterministic variant of `path_linear_sgd`, on `params.nthreads` threads.
+/// Deterministic variant of `path_linear_sgd`, on the threads of the current
+/// rayon pool (`params.nthreads` is not used).
 ///
 /// Performs exactly `iter_max × min_term_updates` update steps in batches;
-/// the layout is the same for any number of threads.
+/// the layout is the same for any number of threads. The batches run as rayon
+/// tasks, so concurrent callers share the pool's threads instead of each
+/// starting its own.
 fn path_linear_sgd_deterministic(
     graph: &BidirectedGraph,
     params: &PathSGDParams,
@@ -346,8 +350,7 @@ fn path_linear_sgd_deterministic(
     // The updates of a batch read the positions of the batch start, each
     // chunk of a batch draws from its own seeded RNG, and the moves are added
     // to each node in chunk order: the layout is the same for any number of
-    // threads. Threads take chunks, then node buckets, in turn.
-    let nthreads = params.nthreads.max(1);
+    // threads. The pool's threads take chunks, then node buckets.
     let batch_size = (num_nodes as u64 / BATCH_DIV).max(1024);
     const CHUNKS: usize = 64;
     const BUCKETS: usize = 64;
@@ -356,135 +359,119 @@ fn path_linear_sgd_deterministic(
     if params.progress {
         eprintln!(
             "[path_sgd] Deterministic run: {} iterations × {} updates, batches of {}, {} threads",
-            params.iter_max, params.min_term_updates, batch_size, nthreads
+            params.iter_max, params.min_term_updates, batch_size, rayon::current_num_threads()
         );
     }
 
     let xa: Vec<AtomicU64> = x.iter().map(|&v| AtomicU64::new(f64_to_u64(v))).collect();
     // Moves of each chunk in the current batch, by bucket of the node moved
-    let moves: Vec<std::sync::RwLock<Vec<Vec<(u32, f64)>>>> = (0..CHUNKS)
-        .map(|_| std::sync::RwLock::new(vec![Vec::new(); BUCKETS]))
-        .collect();
-    let barrier = std::sync::Barrier::new(nthreads);
-    let worker = |t: usize| {
-        for iteration in 1..=params.iter_max {
-            let eta = etas
-                .get(iteration as usize)
-                .copied()
-                .unwrap_or_else(|| *etas.last().unwrap());
-            let (theta, cooling) = if iteration > first_cooling_iteration {
-                (0.001, true)
+    let mut moves: Vec<Vec<Vec<(u32, f64)>>> = vec![vec![Vec::new(); BUCKETS]; CHUNKS];
+    for iteration in 1..=params.iter_max {
+        let eta = etas
+            .get(iteration as usize)
+            .copied()
+            .unwrap_or_else(|| *etas.last().unwrap());
+        let (theta, cooling) = if iteration > first_cooling_iteration {
+            (0.001, true)
+        } else {
+            (params.theta, false)
+        };
+        let zeta2theta = 1.0 + fast_precise_pow(0.5, theta);
+        let zipf_jump = |rng: &mut Xoshiro256Plus, jump_space: u64| -> u64 {
+            let space_idx = if jump_space > params.space_max {
+                params.space_max as usize
+                    + ((jump_space - params.space_max) / params.space_quantization_step)
+                        as usize
+                    + 1
             } else {
-                (params.theta, false)
+                jump_space as usize
             };
-            let zeta2theta = 1.0 + fast_precise_pow(0.5, theta);
-            let zipf_jump = |rng: &mut Xoshiro256Plus, jump_space: u64| -> u64 {
-                let space_idx = if jump_space > params.space_max {
-                    params.space_max as usize
-                        + ((jump_space - params.space_max) / params.space_quantization_step)
-                            as usize
-                        + 1
-                } else {
-                    jump_space as usize
-                };
-                let space_idx = space_idx.min(zetas.len() - 1);
-                DirtyZipfian::new(1, jump_space, theta, zetas[space_idx], zeta2theta).sample(rng)
-            };
-            // One update: the two node indices and the move of the first
-            // (the second moves the opposite way).
-            let sample_update = |rng: &mut Xoshiro256Plus| -> Option<(usize, usize, f64)> {
-                let step_idx = step_dist.sample(rng);
-                let path_idx = path_index.get_path_of_step(step_idx);
-                let path_step_count = path_index.get_path_step_count(path_idx);
-                if path_step_count == 1 {
-                    return None;
-                }
-                let rank_a = path_index.get_rank_of_step(step_idx);
-                let mut rank_b = rank_a;
-                if cooling || flip_dist.sample(rng) == 1 {
-                    if rank_a > 0 && (flip_dist.sample(rng) == 1 || rank_a == path_step_count - 1)
-                    {
-                        let z_i = zipf_jump(rng, params.space.min(rank_a as u64));
-                        rank_b = rank_a.saturating_sub(z_i as usize);
-                    } else if rank_a < path_step_count - 1 {
-                        let z_i = zipf_jump(
-                            rng,
-                            params.space.min((path_step_count - rank_a - 1) as u64),
-                        );
-                        rank_b = (rank_a + z_i as usize).min(path_step_count - 1);
-                    }
-                } else {
-                    rank_b = Uniform::new(0, path_step_count).unwrap().sample(rng);
-                }
-                if rank_a == rank_b {
-                    return None;
-                }
-                let step_a_idx = path_index.get_step_at_path_position(path_idx, rank_a);
-                let step_b_idx = path_index.get_step_at_path_position(path_idx, rank_b);
-                let term_i = path_index.get_handle_of_step(step_a_idx);
-                let term_j = path_index.get_handle_of_step(step_b_idx);
-                let pos_a = path_index.get_position_of_step(step_a_idx) as f64;
-                let pos_b = path_index.get_position_of_step(step_b_idx) as f64;
-                let term_dist = (pos_a - pos_b).abs();
-                if term_dist == 0.0 {
-                    return None;
-                }
-                let mu = (eta / term_dist).min(1.0);
-                let i = *handle_to_idx.get(&Handle::forward(term_i.node_id()))?;
-                let j = *handle_to_idx.get(&Handle::forward(term_j.node_id()))?;
-                let mut dx = u64_to_f64(xa[i].load(Ordering::Relaxed))
-                    - u64_to_f64(xa[j].load(Ordering::Relaxed));
-                if dx == 0.0 {
-                    dx = 1e-9;
-                }
-                let mag = dx.abs();
-                let r = mu * (mag - term_dist) / 2.0 / mag;
-                Some((i, j, r * dx))
-            };
-
-            let mut done = 0u64;
-            let mut batch = 0u64;
-            while done < params.min_term_updates {
-                let m = batch_size.min(params.min_term_updates - done);
-                for c in (t..CHUNKS).step_by(nthreads) {
-                    let key = splitmix64(iteration ^ splitmix64(batch ^ splitmix64(c as u64)));
-                    let mut rng = Xoshiro256Plus::seed_from_u64(params.seed ^ key);
-                    let mut out = moves[c].write().unwrap();
-                    out.iter_mut().for_each(Vec::clear);
-                    let (lo, hi) = (m * c as u64 / CHUNKS as u64, m * (c as u64 + 1) / CHUNKS as u64);
-                    for _ in lo..hi {
-                        if let Some((i, j, r_x)) = sample_update(&mut rng) {
-                            out[i / bucket_width].push((i as u32, -r_x));
-                            out[j / bucket_width].push((j as u32, r_x));
-                        }
-                    }
-                }
-                barrier.wait();
-                for b in (t..BUCKETS).step_by(nthreads) {
-                    for chunk in &moves {
-                        for &(node, d) in &chunk.read().unwrap()[b] {
-                            let cell = &xa[node as usize];
-                            cell.store(
-                                f64_to_u64(u64_to_f64(cell.load(Ordering::Relaxed)) + d),
-                                Ordering::Relaxed,
-                            );
-                        }
-                    }
-                }
-                barrier.wait();
-                done += m;
-                batch += 1;
+            let space_idx = space_idx.min(zetas.len() - 1);
+            DirtyZipfian::new(1, jump_space, theta, zetas[space_idx], zeta2theta).sample(rng)
+        };
+        // One update: the two node indices and the move of the first
+        // (the second moves the opposite way).
+        let sample_update = |rng: &mut Xoshiro256Plus| -> Option<(usize, usize, f64)> {
+            let step_idx = step_dist.sample(rng);
+            let path_idx = path_index.get_path_of_step(step_idx);
+            let path_step_count = path_index.get_path_step_count(path_idx);
+            if path_step_count == 1 {
+                return None;
             }
+            let rank_a = path_index.get_rank_of_step(step_idx);
+            let mut rank_b = rank_a;
+            if cooling || flip_dist.sample(rng) == 1 {
+                if rank_a > 0 && (flip_dist.sample(rng) == 1 || rank_a == path_step_count - 1)
+                {
+                    let z_i = zipf_jump(rng, params.space.min(rank_a as u64));
+                    rank_b = rank_a.saturating_sub(z_i as usize);
+                } else if rank_a < path_step_count - 1 {
+                    let z_i = zipf_jump(
+                        rng,
+                        params.space.min((path_step_count - rank_a - 1) as u64),
+                    );
+                    rank_b = (rank_a + z_i as usize).min(path_step_count - 1);
+                }
+            } else {
+                rank_b = Uniform::new(0, path_step_count).unwrap().sample(rng);
+            }
+            if rank_a == rank_b {
+                return None;
+            }
+            let step_a_idx = path_index.get_step_at_path_position(path_idx, rank_a);
+            let step_b_idx = path_index.get_step_at_path_position(path_idx, rank_b);
+            let term_i = path_index.get_handle_of_step(step_a_idx);
+            let term_j = path_index.get_handle_of_step(step_b_idx);
+            let pos_a = path_index.get_position_of_step(step_a_idx) as f64;
+            let pos_b = path_index.get_position_of_step(step_b_idx) as f64;
+            let term_dist = (pos_a - pos_b).abs();
+            if term_dist == 0.0 {
+                return None;
+            }
+            let mu = (eta / term_dist).min(1.0);
+            let i = *handle_to_idx.get(&Handle::forward(term_i.node_id()))?;
+            let j = *handle_to_idx.get(&Handle::forward(term_j.node_id()))?;
+            let mut dx = u64_to_f64(xa[i].load(Ordering::Relaxed))
+                - u64_to_f64(xa[j].load(Ordering::Relaxed));
+            if dx == 0.0 {
+                dx = 1e-9;
+            }
+            let mag = dx.abs();
+            let r = mu * (mag - term_dist) / 2.0 / mag;
+            Some((i, j, r * dx))
+        };
+
+        let mut done = 0u64;
+        let mut batch = 0u64;
+        while done < params.min_term_updates {
+            let m = batch_size.min(params.min_term_updates - done);
+            moves.par_iter_mut().enumerate().for_each(|(c, out)| {
+                let key = splitmix64(iteration ^ splitmix64(batch ^ splitmix64(c as u64)));
+                let mut rng = Xoshiro256Plus::seed_from_u64(params.seed ^ key);
+                out.iter_mut().for_each(Vec::clear);
+                let (lo, hi) = (m * c as u64 / CHUNKS as u64, m * (c as u64 + 1) / CHUNKS as u64);
+                for _ in lo..hi {
+                    if let Some((i, j, r_x)) = sample_update(&mut rng) {
+                        out[i / bucket_width].push((i as u32, -r_x));
+                        out[j / bucket_width].push((j as u32, r_x));
+                    }
+                }
+            });
+            (0..BUCKETS).into_par_iter().for_each(|b| {
+                for chunk in &moves {
+                    for &(node, d) in &chunk[b] {
+                        let cell = &xa[node as usize];
+                        cell.store(
+                            f64_to_u64(u64_to_f64(cell.load(Ordering::Relaxed)) + d),
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            });
+            done += m;
+            batch += 1;
         }
-    };
-    thread::scope(|s| {
-        let worker = &worker;
-        let handles: Vec<_> = (1..nthreads).map(|t| s.spawn(move || worker(t))).collect();
-        worker(0);
-        for h in handles {
-            h.join().expect("SGD thread panicked");
-        }
-    });
+    }
     let x: Vec<f64> = xa.iter().map(|v| u64_to_f64(v.load(Ordering::Relaxed))).collect();
     let mut positions = HashMap::default();
     for (idx, &pos) in x.iter().enumerate() {

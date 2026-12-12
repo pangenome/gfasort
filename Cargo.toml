@@ -38,6 +38,7 @@ required-features = ["cli"]
 rand = "0.9"
 rand_distr = "0.5"
 rand_xoshiro = "0.7"
+rayon = "1"
 sha2 = "0.10"
 clap = { version = "4.5", features = ["derive"], optional = true }
 
