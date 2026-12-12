@@ -182,6 +182,19 @@ fn fast_precise_pow(a: f64, b: f64) -> f64 {
 }
 
 /// Convert f64 to u64 bits for atomic operations
+/// Deterministic SGD batch: one update per `BATCH_DIV` nodes. On a
+/// 5.6M-node yeast graph, nodes/64 gave the Hogwild layout (mean link
+/// distance 83.5), nodes/4 did not (381.6).
+const BATCH_DIV: u64 = 64;
+
+/// SplitMix64 finalizer: spreads (iteration, batch, chunk) over seed space
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 fn f64_to_u64(f: f64) -> u64 {
     f.to_bits()
 }
@@ -209,6 +222,8 @@ pub struct PathSGDParams {
     pub progress: bool,
     /// Random seed for SGD (0 = use time-based seed for non-deterministic behavior)
     pub seed: u64,
+    /// Same layout for any `nthreads` (one thread always gives it)
+    pub deterministic: bool,
 }
 
 impl Default for PathSGDParams {
@@ -229,14 +244,15 @@ impl Default for PathSGDParams {
             nthreads: 1,
             progress: false,
             seed: 9399220,  // ODGI's default fixed seed for reproducibility
+            deterministic: false,
         }
     }
 }
 
-/// Deterministic single-threaded variant of `path_linear_sgd`.
+/// Deterministic variant of `path_linear_sgd`, on `params.nthreads` threads.
 ///
-/// Performs exactly `iter_max × min_term_updates` update steps in a
-/// fixed order, driven by a single-seeded `Xoshiro256Plus` RNG.
+/// Performs exactly `iter_max × min_term_updates` update steps in batches;
+/// the layout is the same for any number of threads.
 fn path_linear_sgd_deterministic(
     graph: &BidirectedGraph,
     params: &PathSGDParams,
@@ -323,142 +339,153 @@ fn path_linear_sgd_deterministic(
         }
     }
 
-    let mut rng = Xoshiro256Plus::seed_from_u64(params.seed);
     let total_steps = path_index.get_total_steps();
     let step_dist = Uniform::new(0, total_steps).unwrap();
     let flip_dist = Uniform::new(0, 2).unwrap();
 
+    // The updates of a batch read the positions of the batch start, each
+    // chunk of a batch draws from its own seeded RNG, and the moves are added
+    // to each node in chunk order: the layout is the same for any number of
+    // threads. Threads take chunks, then node buckets, in turn.
+    let nthreads = params.nthreads.max(1);
+    let batch_size = (num_nodes as u64 / BATCH_DIV).max(1024);
+    const CHUNKS: usize = 64;
+    const BUCKETS: usize = 64;
+    let bucket_width = num_nodes.div_ceil(BUCKETS);
+
     if params.progress {
         eprintln!(
-            "[path_sgd] Deterministic run: {} iterations × {} updates",
-            params.iter_max, params.min_term_updates
+            "[path_sgd] Deterministic run: {} iterations × {} updates, batches of {}, {} threads",
+            params.iter_max, params.min_term_updates, batch_size, nthreads
         );
     }
 
-    for iteration in 1..=params.iter_max {
-        let eta = etas
-            .get(iteration as usize)
-            .copied()
-            .unwrap_or_else(|| *etas.last().unwrap());
-        let (theta, cooling) = if iteration > first_cooling_iteration {
-            (0.001, true)
-        } else {
-            (params.theta, false)
-        };
-        let zeta2theta = 1.0 + fast_precise_pow(0.5, theta);
-
-        for _ in 0..params.min_term_updates {
-            // Sample a step.
-            let step_idx = step_dist.sample(&mut rng);
-            let path_idx = path_index.get_path_of_step(step_idx);
-            let path_step_count = path_index.get_path_step_count(path_idx);
-            if path_step_count == 1 {
-                continue;
-            }
-            let rank_a = path_index.get_rank_of_step(step_idx);
-            let mut rank_b = rank_a;
-
-            if cooling || flip_dist.sample(&mut rng) == 1 {
-                if rank_a > 0
-                    && (flip_dist.sample(&mut rng) == 1
-                        || rank_a == path_step_count - 1)
-                {
-                    let jump_space = params.space.min(rank_a as u64);
-                    let space_idx = if jump_space > params.space_max {
-                        params.space_max as usize
-                            + ((jump_space - params.space_max)
-                                / params.space_quantization_step)
-                                as usize
-                            + 1
-                    } else {
-                        jump_space as usize
-                    };
-                    let space_idx = space_idx.min(zetas.len() - 1);
-                    let zipf = DirtyZipfian::new(
-                        1,
-                        jump_space,
-                        theta,
-                        zetas[space_idx],
-                        zeta2theta,
-                    );
-                    let z_i = zipf.sample(&mut rng);
-                    rank_b = rank_a.saturating_sub(z_i as usize);
-                } else if rank_a < path_step_count - 1 {
-                    let jump_space =
-                        params.space.min((path_step_count - rank_a - 1) as u64);
-                    let space_idx = if jump_space > params.space_max {
-                        params.space_max as usize
-                            + ((jump_space - params.space_max)
-                                / params.space_quantization_step)
-                                as usize
-                            + 1
-                    } else {
-                        jump_space as usize
-                    };
-                    let space_idx = space_idx.min(zetas.len() - 1);
-                    let zipf = DirtyZipfian::new(
-                        1,
-                        jump_space,
-                        theta,
-                        zetas[space_idx],
-                        zeta2theta,
-                    );
-                    let z_i = zipf.sample(&mut rng);
-                    rank_b = (rank_a + z_i as usize).min(path_step_count - 1);
-                }
+    let xa: Vec<AtomicU64> = x.iter().map(|&v| AtomicU64::new(f64_to_u64(v))).collect();
+    // Moves of each chunk in the current batch, by bucket of the node moved
+    let moves: Vec<std::sync::RwLock<Vec<Vec<(u32, f64)>>>> = (0..CHUNKS)
+        .map(|_| std::sync::RwLock::new(vec![Vec::new(); BUCKETS]))
+        .collect();
+    let barrier = std::sync::Barrier::new(nthreads);
+    let worker = |t: usize| {
+        for iteration in 1..=params.iter_max {
+            let eta = etas
+                .get(iteration as usize)
+                .copied()
+                .unwrap_or_else(|| *etas.last().unwrap());
+            let (theta, cooling) = if iteration > first_cooling_iteration {
+                (0.001, true)
             } else {
-                let rank_dist = Uniform::new(0, path_step_count).unwrap();
-                rank_b = rank_dist.sample(&mut rng);
-            }
-
-            if rank_a == rank_b {
-                continue;
-            }
-
-            let step_a_idx = path_index.get_step_at_path_position(path_idx, rank_a);
-            let step_b_idx = path_index.get_step_at_path_position(path_idx, rank_b);
-            let term_i = path_index.get_handle_of_step(step_a_idx);
-            let term_j = path_index.get_handle_of_step(step_b_idx);
-            let pos_a = path_index.get_position_of_step(step_a_idx) as f64;
-            let pos_b = path_index.get_position_of_step(step_b_idx) as f64;
-
-            let term_dist = (pos_a - pos_b).abs();
-            if term_dist == 0.0 {
-                continue;
-            }
-            let term_weight = 1.0 / term_dist;
-            let mu = (eta * term_weight).min(1.0);
-
-            let i = match handle_to_idx
-                .get(&Handle::forward(term_i.node_id()))
-                .copied()
-            {
-                Some(idx) => idx,
-                None => continue,
+                (params.theta, false)
             };
-            let j = match handle_to_idx
-                .get(&Handle::forward(term_j.node_id()))
-                .copied()
-            {
-                Some(idx) => idx,
-                None => continue,
+            let zeta2theta = 1.0 + fast_precise_pow(0.5, theta);
+            let zipf_jump = |rng: &mut Xoshiro256Plus, jump_space: u64| -> u64 {
+                let space_idx = if jump_space > params.space_max {
+                    params.space_max as usize
+                        + ((jump_space - params.space_max) / params.space_quantization_step)
+                            as usize
+                        + 1
+                } else {
+                    jump_space as usize
+                };
+                let space_idx = space_idx.min(zetas.len() - 1);
+                DirtyZipfian::new(1, jump_space, theta, zetas[space_idx], zeta2theta).sample(rng)
+            };
+            // One update: the two node indices and the move of the first
+            // (the second moves the opposite way).
+            let sample_update = |rng: &mut Xoshiro256Plus| -> Option<(usize, usize, f64)> {
+                let step_idx = step_dist.sample(rng);
+                let path_idx = path_index.get_path_of_step(step_idx);
+                let path_step_count = path_index.get_path_step_count(path_idx);
+                if path_step_count == 1 {
+                    return None;
+                }
+                let rank_a = path_index.get_rank_of_step(step_idx);
+                let mut rank_b = rank_a;
+                if cooling || flip_dist.sample(rng) == 1 {
+                    if rank_a > 0 && (flip_dist.sample(rng) == 1 || rank_a == path_step_count - 1)
+                    {
+                        let z_i = zipf_jump(rng, params.space.min(rank_a as u64));
+                        rank_b = rank_a.saturating_sub(z_i as usize);
+                    } else if rank_a < path_step_count - 1 {
+                        let z_i = zipf_jump(
+                            rng,
+                            params.space.min((path_step_count - rank_a - 1) as u64),
+                        );
+                        rank_b = (rank_a + z_i as usize).min(path_step_count - 1);
+                    }
+                } else {
+                    rank_b = Uniform::new(0, path_step_count).unwrap().sample(rng);
+                }
+                if rank_a == rank_b {
+                    return None;
+                }
+                let step_a_idx = path_index.get_step_at_path_position(path_idx, rank_a);
+                let step_b_idx = path_index.get_step_at_path_position(path_idx, rank_b);
+                let term_i = path_index.get_handle_of_step(step_a_idx);
+                let term_j = path_index.get_handle_of_step(step_b_idx);
+                let pos_a = path_index.get_position_of_step(step_a_idx) as f64;
+                let pos_b = path_index.get_position_of_step(step_b_idx) as f64;
+                let term_dist = (pos_a - pos_b).abs();
+                if term_dist == 0.0 {
+                    return None;
+                }
+                let mu = (eta / term_dist).min(1.0);
+                let i = *handle_to_idx.get(&Handle::forward(term_i.node_id()))?;
+                let j = *handle_to_idx.get(&Handle::forward(term_j.node_id()))?;
+                let mut dx = u64_to_f64(xa[i].load(Ordering::Relaxed))
+                    - u64_to_f64(xa[j].load(Ordering::Relaxed));
+                if dx == 0.0 {
+                    dx = 1e-9;
+                }
+                let mag = dx.abs();
+                let r = mu * (mag - term_dist) / 2.0 / mag;
+                Some((i, j, r * dx))
             };
 
-            let x_i = x[i];
-            let x_j = x[j];
-            let mut dx = x_i - x_j;
-            if dx == 0.0 {
-                dx = 1e-9;
+            let mut done = 0u64;
+            let mut batch = 0u64;
+            while done < params.min_term_updates {
+                let m = batch_size.min(params.min_term_updates - done);
+                for c in (t..CHUNKS).step_by(nthreads) {
+                    let key = splitmix64(iteration ^ splitmix64(batch ^ splitmix64(c as u64)));
+                    let mut rng = Xoshiro256Plus::seed_from_u64(params.seed ^ key);
+                    let mut out = moves[c].write().unwrap();
+                    out.iter_mut().for_each(Vec::clear);
+                    let (lo, hi) = (m * c as u64 / CHUNKS as u64, m * (c as u64 + 1) / CHUNKS as u64);
+                    for _ in lo..hi {
+                        if let Some((i, j, r_x)) = sample_update(&mut rng) {
+                            out[i / bucket_width].push((i as u32, -r_x));
+                            out[j / bucket_width].push((j as u32, r_x));
+                        }
+                    }
+                }
+                barrier.wait();
+                for b in (t..BUCKETS).step_by(nthreads) {
+                    for chunk in &moves {
+                        for &(node, d) in &chunk.read().unwrap()[b] {
+                            let cell = &xa[node as usize];
+                            cell.store(
+                                f64_to_u64(u64_to_f64(cell.load(Ordering::Relaxed)) + d),
+                                Ordering::Relaxed,
+                            );
+                        }
+                    }
+                }
+                barrier.wait();
+                done += m;
+                batch += 1;
             }
-            let mag = dx.abs();
-            let delta_update = mu * (mag - term_dist) / 2.0;
-            let r = delta_update / mag;
-            let r_x = r * dx;
-            x[i] = x[i] - r_x;
-            x[j] = x[j] + r_x;
         }
-    }
-
+    };
+    thread::scope(|s| {
+        let worker = &worker;
+        let handles: Vec<_> = (1..nthreads).map(|t| s.spawn(move || worker(t))).collect();
+        worker(0);
+        for h in handles {
+            h.join().expect("SGD thread panicked");
+        }
+    });
+    let x: Vec<f64> = xa.iter().map(|v| u64_to_f64(v.load(Ordering::Relaxed))).collect();
     let mut positions = HashMap::default();
     for (idx, &pos) in x.iter().enumerate() {
         positions.insert(idx, pos);
@@ -477,7 +504,7 @@ pub fn path_linear_sgd(
     graph: Arc<BidirectedGraph>,
     params: PathSGDParams,
 ) -> HashMap<usize, f64> {
-    if params.nthreads <= 1 {
+    if params.nthreads <= 1 || params.deterministic {
         return path_linear_sgd_deterministic(&graph, &params);
     }
     let num_nodes = graph.node_count();

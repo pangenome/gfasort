@@ -318,3 +318,20 @@ fn test_unchop_matches_reference() {
         "78f494da999ba7c8d454920d102211925121f46f81bd2f79ba8d53c925cac473"
     );
 }
+
+/// Deterministic path SGD gives the same layout on 1, 3 and 8 threads.
+#[test]
+fn test_deterministic_sgd_same_for_any_thread_count() {
+    let graph = gfa_parser::load_gfa(Path::new("tests/data/DRB1-3123.gfa")).expect("Failed to load GFA");
+    let orders: Vec<Vec<Handle>> = [1, 3, 8]
+        .iter()
+        .map(|&t| {
+            let mut params = YgsParams::from_graph(&graph, 0, t).path_sgd;
+            params.deterministic = true;
+            path_sgd_sort(&graph, params)
+        })
+        .collect();
+    assert!(!orders[0].is_empty());
+    assert_eq!(orders[0], orders[1]);
+    assert_eq!(orders[0], orders[2]);
+}

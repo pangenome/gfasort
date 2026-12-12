@@ -68,6 +68,10 @@ struct Args {
     #[arg(short = 't', long, default_value = "1")]
     threads: usize,
 
+    /// Same path SGD layout for any number of threads
+    #[arg(long)]
+    deterministic: bool,
+
     /// Verbosity level (0=none, 1=basic, 2=detailed)
     #[arg(short = 'v', long, default_value = "1")]
     verbose: u8,
@@ -222,6 +226,7 @@ fn main() {
     let ygs_params = YgsParams::from_graph(&graph, args.verbose, args.threads);
     let mut sgd_params = ygs_params.path_sgd.clone();
     sgd_params.iter_max = args.iter_max as u64;
+    sgd_params.deterministic = args.deterministic;
 
     // Build layout params once (in case L is used)
     let mut layout_params = LayoutSGDParams::from_graph(&graph, args.dimensions, args.threads);
