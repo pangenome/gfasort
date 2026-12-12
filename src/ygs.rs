@@ -38,6 +38,7 @@ impl Default for YgsParams {
                 nthreads: 1,
                 progress: false,
                 seed: 9399220,  // ODGI's fixed seed for deterministic behavior
+                deterministic: false,
             },
             verbose: 0,
         }
