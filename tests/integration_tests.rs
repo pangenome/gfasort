@@ -319,7 +319,7 @@ fn test_unchop_matches_reference() {
     );
 }
 
-/// Deterministic path SGD gives the same layout on 1, 3 and 8 threads.
+/// Deterministic path SGD gives the same layout in rayon pools of 1, 3 and 8 threads.
 #[test]
 fn test_deterministic_sgd_same_for_any_thread_count() {
     let graph = gfa_parser::load_gfa(Path::new("tests/data/DRB1-3123.gfa")).expect("Failed to load GFA");
@@ -328,7 +328,8 @@ fn test_deterministic_sgd_same_for_any_thread_count() {
         .map(|&t| {
             let mut params = YgsParams::from_graph(&graph, 0, t).path_sgd;
             params.deterministic = true;
-            path_sgd_sort(&graph, params)
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap();
+            pool.install(|| path_sgd_sort(&graph, params))
         })
         .collect();
     assert!(!orders[0].is_empty());

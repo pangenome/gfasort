@@ -185,6 +185,11 @@ fn validate_pipeline(pipeline: &str) -> Result<(), String> {
 
 fn main() {
     let args = Args::parse();
+    // Deterministic path SGD runs on the global rayon pool
+    if let Err(e) = rayon::ThreadPoolBuilder::new().num_threads(args.threads.max(1)).build_global() {
+        eprintln!("Error building the thread pool: {}", e);
+        process::exit(1);
+    }
 
     // Validate pipeline string
     if let Err(e) = validate_pipeline(&args.pipeline) {
