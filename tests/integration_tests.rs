@@ -319,6 +319,23 @@ fn test_unchop_matches_reference() {
     );
 }
 
+/// Path 1,2,3,2,3,4: chain 2-3 becomes one node stepped twice, so the 3->2 edge must become its self-loop.
+#[test]
+fn test_unchop_keeps_loop_over_chain() {
+    let mut graph = BidirectedGraph::new();
+    for (id, base) in [(1, b'A'), (2, b'C'), (3, b'G'), (4, b'T')] {
+        graph.add_node(id, vec![base]);
+    }
+    for (from, to) in [(1, 2), (2, 3), (3, 2), (3, 4)] {
+        graph.add_edge(Handle::forward(from), Handle::forward(to));
+    }
+    graph.build_path("p".into(), [1, 2, 3, 2, 3, 4].iter().map(|&id| (id, false)).collect());
+    unchop_only(&mut graph, 0);
+    let steps = &graph.paths[0].steps;
+    assert_eq!(steps.len(), 4, "chain 2-3 not merged");
+    assert!(steps.windows(2).all(|w| graph.has_edge(w[0], w[1])), "path step without edge");
+}
+
 /// Deterministic path SGD gives the same layout in rayon pools of 1, 3 and 8 threads.
 #[test]
 fn test_deterministic_sgd_same_for_any_thread_count() {
