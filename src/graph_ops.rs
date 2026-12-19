@@ -379,47 +379,20 @@ impl BidirectedGraph {
         touched.sort_unstable();
         touched.dedup();
 
+        // Chain ends map to the new node, inner chain handles to None
+        let exit = |h: Handle| match h {
+            h if h == last_handle => Some(new_handle_forward),
+            h if h == first_handle.flip() => Some(new_handle_reverse),
+            h if merged_node_ids.contains(&h.node_id()) => None,
+            h => Some(h),
+        };
+        let entry = |h: Handle| exit(h.flip()).map(|h| h.flip());
+        // Internal edges drop; an edge from the chain's end back to its start becomes a self-loop
         let mut new_edges = Vec::new();
         for edge in &touched {
             self.edges.remove(edge);
-            let from_in_chain = merged_node_ids.contains(&edge.from.node_id());
-            let to_in_chain = merged_node_ids.contains(&edge.to.node_id());
-
-            if from_in_chain && to_in_chain {
-                // Both ends are in the chain - this is an internal edge, skip it
-                continue;
-            } else if from_in_chain {
-                // Edge goes FROM a node in the chain TO outside
-                // Check if it's from the last handle of the forward chain
-                if edge.from == last_handle {
-                    new_edges.push(BiEdge {
-                        from: new_handle_forward,
-                        to: edge.to,
-                    });
-                }
-                // Check if it's from the first handle of the reverse chain
-                if edge.from == first_handle.flip() {
-                    new_edges.push(BiEdge {
-                        from: new_handle_reverse,
-                        to: edge.to,
-                    });
-                }
-            } else {
-                // Edge goes FROM outside TO a node in the chain
-                // Check if it's to the first handle of the forward chain
-                if edge.to == first_handle {
-                    new_edges.push(BiEdge {
-                        from: edge.from,
-                        to: new_handle_forward,
-                    });
-                }
-                // Check if it's to the last handle of the reverse chain
-                if edge.to == last_handle.flip() {
-                    new_edges.push(BiEdge {
-                        from: edge.from,
-                        to: new_handle_reverse,
-                    });
-                }
+            if let (Some(from), Some(to)) = (exit(edge.from), entry(edge.to)) {
+                new_edges.push(BiEdge { from, to });
             }
         }
         for edge in new_edges {
